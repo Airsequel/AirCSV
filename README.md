@@ -86,3 +86,10 @@ make help    # List all make targets
 make dev     # Build and launch the app with an example CSV
 make test    # Run the test suite
 ```
+
+
+## Related
+
+- [Caxton](https://caxton.app/) —
+    Native macOS editor for huge text files and CSVs.
+    Opens 10 GB logs and multi-million-row tables instantly.
