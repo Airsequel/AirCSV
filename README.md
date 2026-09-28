@@ -93,3 +93,9 @@ make test    # Run the test suite
 - [Caxton](https://caxton.app/) —
     Native macOS editor for huge text files and CSVs.
     Opens 10 GB logs and multi-million-row tables instantly.
+- [Gridka](https://ceesaxp.github.io/gridka/) —
+    Native macOS CSV viewer powered by DuckDB.
+    Handles 100M+ row files with sorting, filtering, and search.
+- [SmoothCSV](https://smoothcsv.com/) —
+    Cross-platform CSV editor for macOS, Windows, and Linux.
+    Spreadsheet-like editing with SQL queries, sorting, and filtering.
