@@ -74,6 +74,76 @@ struct CSVTableView: View {
   /// wrapped cells make row heights vary.
   @State private var rowHeights: [CSVRow.ID: CGFloat] = [:]
 
+  // Find (Cmd+F)
+  @State private var findVisible = false
+  @State private var findQuery = ""
+  @FocusState private var findFieldFocused: Bool
+  @State private var findMatches: [FindMatch] = []
+  /// Index into `findMatches` of the match last navigated to.
+  @State private var currentFindMatch: Int?
+  @State private var findCancellation: FindCancellation?
+  /// Drives programmatic scrolling to find matches.
+  @State private var scrollPosition = ScrollPosition()
+  /// Frames of the rendered rows, for scrolling to a row by offset.
+  @State private var rowTracker = RowTracker()
+  /// Incremented per scroll-to-match, so a newer one cancels the
+  /// correction loop of an older one.
+  @State private var scrollJob = 0
+
+  /// The window hosting this table, which scopes the key monitor.
+  @State private var hostWindow = WindowReference()
+  /// Latest scroll geometry, for scrolling find matches into view. A
+  /// plain reference rather than state, so scrolling doesn't re-render
+  /// the table every frame.
+  @State private var scrollMetrics = ScrollMetrics()
+
+  final class ScrollMetrics {
+    struct Snapshot: Equatable {
+      var offset: CGPoint = .zero
+      var viewportSize: CGSize = .zero
+      var contentSize: CGSize = .zero
+    }
+    var latest = Snapshot()
+  }
+
+  /// Content-space frames (and indices) of rows, and the pinned header's
+  /// height. A plain reference rather than state for the same reason as
+  /// `ScrollMetrics`.
+  ///
+  /// Frames are in content coordinates because those only change with
+  /// layout, not scrolling. That matters for a row that's scrolled away
+  /// and back: the lazy stack keeps its view, its frame is unchanged, and
+  /// so no geometry change fires — the remembered frame must still hold.
+  /// Keyed by row ID, which, unlike the index, survives row moves.
+  final class RowTracker {
+    private var rows: [CSVRow.ID: (index: Int, frame: CGRect)] = [:]
+    private var rendered: Set<CSVRow.ID> = []
+    var headerHeight: CGFloat = 0
+
+    func update(_ id: CSVRow.ID, index: Int, frame: CGRect) { rows[id] = (index, frame) }
+    func appeared(_ id: CSVRow.ID) { rendered.insert(id) }
+    func disappeared(_ id: CSVRow.ID) { rendered.remove(id) }
+
+    /// The content-space frame of a currently rendered row.
+    func frame(of id: CSVRow.ID) -> CGRect? {
+      rendered.contains(id) ? rows[id]?.frame : nil
+    }
+
+    /// The rendered row closest to the index and its content-space frame.
+    func nearestRenderedRow(to index: Int) -> (index: Int, frame: CGRect)? {
+      rendered.lazy.compactMap { self.rows[$0] }
+        .min { abs($0.index - index) < abs($1.index - index) }
+    }
+
+    /// Mean height of the rendered rows, the best guess for rows that
+    /// aren't rendered.
+    var averageRowHeight: CGFloat {
+      let heights = rendered.compactMap { rows[$0]?.frame.height }
+      guard !heights.isEmpty else { return 30 }
+      return heights.reduce(0, +) / CGFloat(heights.count)
+    }
+  }
+
   /// Range bounds of the cell selection rectangle, recomputed once per
   /// render and threaded into the cells, which test membership by index.
   typealias SelectionRect = (rows: ClosedRange<Int>, columns: ClosedRange<Int>)
@@ -262,6 +332,180 @@ struct CSVTableView: View {
     return indicator.insertAfter ? index + 1 : index
   }
 
+  // MARK: - Find
+
+  /// Show the find bar and focus its field, ending any edit session.
+  func openFind() {
+    if selection.editingCell != nil {
+      selection.endEditing()
+      focusedCell = nil
+    }
+    editingHeader = nil
+    findVisible = true
+    DispatchQueue.main.async {
+      // Like other Mac apps, Cmd+F in an already focused find field
+      // selects the query (a newly focused field selects all anyway).
+      if findFieldFocused {
+        (hostWindow.window?.firstResponder as? NSTextView)?.selectAll(nil)
+      }
+      findFieldFocused = true
+    }
+    // Reopening with a remembered query finds again right away.
+    if findMatches.isEmpty { runFind(jumpToMatch: true) }
+  }
+
+  func closeFind() {
+    findCancellation?.cancel()
+    findCancellation = nil
+    findVisible = false
+    findFieldFocused = false
+    findMatches = []
+    currentFindMatch = nil
+  }
+
+  /// Search the table for the query in the background. With
+  /// `jumpToMatch`, selects the first match at or after the selected
+  /// cell (so refining the query while typing stays on the same cell);
+  /// otherwise, after edits, keeps the current match if it still exists.
+  func runFind(jumpToMatch: Bool) {
+    findCancellation?.cancel()
+    findCancellation = nil
+    guard findVisible, let matcher = FindMatcher(query: findQuery) else {
+      findMatches = []
+      currentFindMatch = nil
+      return
+    }
+    let cancellation = FindCancellation()
+    findCancellation = cancellation
+    let rows = document.rows
+    let headers = document.headers
+    let previous = currentFindMatch.flatMap {
+      findMatches.indices.contains($0) ? findMatches[$0].address : nil
+    }
+    let anchor = jumpToMatch ? selectedCellPosition() : nil
+    Task.detached(priority: .userInitiated) {
+      guard
+        let matches = CSVDocument.findMatches(
+          of: matcher, rows: rows, headers: headers, cancellation: cancellation)
+      else { return }
+      await MainActor.run {
+        guard !cancellation.isCancelled else { return }
+        findCancellation = nil
+        findMatches = matches
+        if matches.isEmpty {
+          currentFindMatch = nil
+        } else if jumpToMatch {
+          let index =
+            anchor.flatMap { anchor in
+              matches.firstIndex { ($0.row, $0.column) >= (anchor.row, anchor.column) }
+            } ?? 0
+          goToFindMatch(index)
+        } else {
+          currentFindMatch =
+            previous.flatMap { address in matches.firstIndex { $0.address == address } }
+        }
+      }
+    }
+  }
+
+  /// Row and column index of the selected cell, if any.
+  private func selectedCellPosition() -> (row: Int, column: Int)? {
+    guard let cell = selection.cell,
+      let row = document.rows.firstIndex(where: { $0.id == cell.rowID }),
+      let column = document.headers.firstIndex(where: { $0.id == cell.headerID })
+    else { return nil }
+    return (row, column)
+  }
+
+  /// Move to the next (or previous) match, wrapping around the table.
+  func stepFindMatch(forward: Bool) {
+    guard !findMatches.isEmpty else { return }
+    let count = findMatches.count
+    let index: Int
+    if let current = currentFindMatch {
+      index = (current + (forward ? 1 : -1) + count) % count
+    } else {
+      index = forward ? 0 : count - 1
+    }
+    goToFindMatch(index)
+  }
+
+  /// Select the match's cell and scroll it into view.
+  private func goToFindMatch(_ index: Int) {
+    let match = findMatches[index]
+    currentFindMatch = index
+    selection.select(cell: match.address)
+    focusedCell = nil
+    // The stored row index is current unless rows moved since the search;
+    // matches are re-run after edits, so the lookup is a rare fallback.
+    let row =
+      document.rows.indices.contains(match.row)
+        && document.rows[match.row].id == match.address.rowID
+      ? match.row
+      : document.rows.firstIndex(where: { $0.id == match.address.rowID })
+    guard let row else { return }
+    scrollJob += 1
+    scroll(to: match.address, row: row, job: scrollJob)
+  }
+
+  /// Scroll the cell into view: its row vertically centered below the
+  /// pinned header, and horizontally only as far as needed — not at all
+  /// when the cell is already fully visible, otherwise centered, or
+  /// left-aligned when it's wider than the viewport.
+  ///
+  /// Scrolls by offset, not by id: SwiftUI's id-based scrolling
+  /// instantiates every row up to the target to look the id up, which
+  /// freezes the app on large files. Rows vary in height (wrapped
+  /// cells), so the row's offset is estimated from the rendered rows,
+  /// then corrected once the target row is laid out. Each attempt waits
+  /// a frame for layout; a newer `job` supersedes this one.
+  private func scroll(to address: CellAddress, row: Int, job: Int, attempt: Int = 0) {
+    guard job == scrollJob, attempt < 12,
+      let column = document.headers.firstIndex(where: { $0.id == address.headerID })
+    else { return }
+    let metrics = scrollMetrics.latest
+
+    let cellStart = document.headers[..<column].reduce(document.rowNumberColumnWidth) {
+      $0 + columnWidth(for: $1)
+    }
+    let cellWidth = columnWidth(for: document.headers[column])
+    let viewportWidth = metrics.viewportSize.width
+    var x = metrics.offset.x
+    if cellStart < x || cellStart + cellWidth > x + viewportWidth {
+      x = cellWidth <= viewportWidth ? cellStart + cellWidth / 2 - viewportWidth / 2 : cellStart
+    }
+    x = min(max(x, 0), max(metrics.contentSize.width - viewportWidth, 0))
+
+    // Center of the area not covered by the pinned header, in viewport
+    // coordinates.
+    let headerHeight = rowTracker.headerHeight
+    let targetMidY = headerHeight + (metrics.viewportSize.height - headerHeight) / 2
+    let maxY = max(metrics.contentSize.height - metrics.viewportSize.height, 0)
+    let y: CGFloat
+    if let frame = rowTracker.frame(of: address.rowID) {
+      let delta = frame.midY - metrics.offset.y - targetMidY
+      // Done once the row is centered, or can't get closer to center
+      // because it's at the top or bottom of the table.
+      if abs(delta) < 1
+        || (delta < 0 && metrics.offset.y <= 0)
+        || (delta > 0 && metrics.offset.y >= maxY)
+      {
+        if abs(x - metrics.offset.x) >= 1 { scrollPosition.scrollTo(x: x, y: metrics.offset.y) }
+        return
+      }
+      y = metrics.offset.y + delta
+    } else if let (nearest, frame) = rowTracker.nearestRenderedRow(to: row) {
+      // Extrapolate from the rendered row nearest to the target.
+      y = frame.midY - targetMidY + CGFloat(row - nearest) * rowTracker.averageRowHeight
+    } else {
+      y = headerHeight + (CGFloat(row) + 0.5) * rowTracker.averageRowHeight - targetMidY
+    }
+    scrollPosition.scrollTo(x: x, y: min(max(y, 0), maxY))
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60) {
+      scroll(to: address, row: row, job: job, attempt: attempt + 1)
+    }
+  }
+
   // MARK: - Insertion lines
 
   /// The accent-colored line shown left of the column at `index` when a
@@ -288,31 +532,61 @@ struct CSVTableView: View {
     let selectionRect = selectionRange()
     let rowGap = indicatedRowGap()
     let columnGap = indicatedColumnGap()
-    GeometryReader { geometry in
-      ScrollView([.horizontal, .vertical]) {
-        LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-          Section {
-            ForEach(Array(document.rows.enumerated()), id: \.element.id) { index, row in
-              dataRow(
-                index: index, row: row,
-                selectionRect: selectionRect, rowGap: rowGap, columnGap: columnGap)
-            }
-            addRowStrip(viewportWidth: geometry.size.width)
-          } header: {
-            tableHeader(columnGap: columnGap)
-          }
-        }
-        .frame(
-          minWidth: geometry.size.width,
-          minHeight: geometry.size.height,
-          alignment: .topLeading
+    let highlightQuery = findVisible && !findQuery.isEmpty ? findQuery : nil
+    VStack(spacing: 0) {
+      if findVisible {
+        FindBar(
+          query: $findQuery,
+          isFocused: $findFieldFocused,
+          matchCount: findMatches.count,
+          currentMatch: currentFindMatch,
+          isSearching: findCancellation != nil,
+          onPrevious: { stepFindMatch(forward: false) },
+          onNext: { stepFindMatch(forward: true) },
+          onDone: closeFind
         )
       }
-      // Anchor a coordinate space to the (non-scrolling) viewport so the
-      // add-row "+" can measure its horizontal position against the window.
-      .coordinateSpace(name: "viewport")
+      GeometryReader { geometry in
+        ScrollView([.horizontal, .vertical]) {
+          LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+            Section {
+              ForEach(Array(document.rows.enumerated()), id: \.element.id) { index, row in
+                dataRow(
+                  index: index, row: row,
+                  selectionRect: selectionRect, rowGap: rowGap, columnGap: columnGap,
+                  highlightQuery: highlightQuery)
+              }
+              addRowStrip(viewportWidth: geometry.size.width)
+            } header: {
+              tableHeader(columnGap: columnGap)
+            }
+          }
+          .frame(
+            minWidth: geometry.size.width,
+            minHeight: geometry.size.height,
+            alignment: .topLeading
+          )
+          .coordinateSpace(name: "content")
+        }
+        // Anchor a coordinate space to the (non-scrolling) viewport so the
+        // add-row "+" can measure its horizontal position against the window.
+        .coordinateSpace(name: "viewport")
+        .scrollPosition($scrollPosition)
+        .onScrollGeometryChange(for: ScrollMetrics.Snapshot.self) {
+          ScrollMetrics.Snapshot(
+            offset: $0.contentOffset, viewportSize: $0.containerSize,
+            contentSize: $0.contentSize)
+        } action: { _, snapshot in
+          scrollMetrics.latest = snapshot
+        }
+      }
     }
+    .background(WindowReader(reference: hostWindow))
     .onAppear { installKeyMonitor() }
+    .onChange(of: findQuery) { runFind(jumpToMatch: true) }
+    // Keep matches in sync with edits while the find bar is open.
+    .onChange(of: document.rows) { if findVisible { runFind(jumpToMatch: false) } }
+    .onChange(of: document.headers) { if findVisible { runFind(jumpToMatch: false) } }
     .onDisappear {
       if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
       keyMonitor = nil
@@ -353,14 +627,16 @@ struct CSVTableView: View {
   @ViewBuilder
   private func dataRow(
     index: Int, row: CSVRow,
-    selectionRect: SelectionRect?, rowGap: Int?, columnGap: Int?
+    selectionRect: SelectionRect?, rowGap: Int?, columnGap: Int?,
+    highlightQuery: String?
   ) -> some View {
     HStack(spacing: 0) {
       rowNumberCell(index: index, row: row)
       ForEach(document.headers) { header in
         dataCell(
           index: index, row: row, header: header,
-          selectionRect: selectionRect, columnGap: columnGap)
+          selectionRect: selectionRect, columnGap: columnGap,
+          highlightQuery: highlightQuery)
       }
     }
     // Size the row to its tallest cell, then let every cell fill
@@ -397,6 +673,13 @@ struct CSVTableView: View {
           }
       }
     )
+    .onGeometryChange(for: CGRect.self) {
+      $0.frame(in: .named("content"))
+    } action: {
+      rowTracker.update(row.id, index: index, frame: $0)
+    }
+    .onAppear { rowTracker.appeared(row.id) }
+    .onDisappear { rowTracker.disappeared(row.id) }
     .onDrop(
       of: [.text],
       delegate: RowReorderDropDelegate(
@@ -455,11 +738,12 @@ struct CSVTableView: View {
 
   /// A single data cell: shows the value, or a field editor while editing.
   /// Handles cell selection, shift+click range extension, double-click to
-  /// edit, and the cell context menu.
+  /// edit, and the cell context menu. Occurrences of `highlightQuery` (the
+  /// active find query) are highlighted.
   @ViewBuilder
   private func dataCell(
     index: Int, row: CSVRow, header: CSVHeader,
-    selectionRect: SelectionRect?, columnGap: Int?
+    selectionRect: SelectionRect?, columnGap: Int?, highlightQuery: String?
   ) -> some View {
     let address = CellAddress(rowID: row.id, headerID: header.id)
     Group {
@@ -473,9 +757,21 @@ struct CSVTableView: View {
         .onSubmit { moveEditing(rowDelta: 1, columnDelta: 0) }
         .onExitCommand { selection.endEditing() }
       } else {
-        Text(document.cellBinding(for: row, header: header).wrappedValue)
-          .lineLimit(wrapContent ? nil : 1)
-          .truncationMode(.tail)
+        // Read from the row value directly: the binding's getter looks the
+        // row up by id with a linear scan, which made rendering rows deep
+        // in a large file take seconds.
+        let content =
+          row.cells.indices.contains(header.columnIndex)
+          ? row.cells[header.columnIndex].content : ""
+        Group {
+          if let highlightQuery {
+            Text(CSVDocument.highlighted(content, query: highlightQuery))
+          } else {
+            Text(content)
+          }
+        }
+        .lineLimit(wrapContent ? nil : 1)
+        .truncationMode(.tail)
       }
     }
     .font(.system(.body, design: .monospaced))
@@ -645,6 +941,11 @@ struct CSVTableView: View {
     .background(chromeBackground)
     .overlay(alignment: .top) { Divider() }
     .overlay(alignment: .bottom) { Divider() }
+    .onGeometryChange(for: CGFloat.self) {
+      $0.size.height
+    } action: {
+      rowTracker.headerHeight = $0
+    }
   }
 
   /// A single header cell: shows the name, or a field editor while
@@ -789,6 +1090,9 @@ struct CSVTableView: View {
   ///   session right, Shift+Tab left.
   /// - While a cell is selected: Return starts editing it, the arrow keys
   ///   move the selection, and Cmd+C/X/V and Cmd+Z/Shift+Cmd+Z act on it.
+  /// - Always: Cmd+F opens the find bar; while it's open, Cmd+G and
+  ///   Shift+Cmd+G step through matches. In its field, Return and
+  ///   Shift+Return step too, and Escape closes it.
   private func installKeyMonitor() {
     let returnKey: UInt16 = 36
     let tabKey: UInt16 = 48
@@ -796,7 +1100,36 @@ struct CSVTableView: View {
     let rightArrow: UInt16 = 124
     let downArrow: UInt16 = 125
     let upArrow: UInt16 = 126
+    let escapeKey: UInt16 = 53
     keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+      // The monitor is app-wide and every open document installs one;
+      // only handle keys sent to this document's window.
+      guard let window = hostWindow.window, event.window === window else { return event }
+      let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+      let commandOnly = flags.subtracting(.shift) == .command
+      let key = event.charactersIgnoringModifiers?.lowercased()
+      // Cmd+F opens find; Cmd+G and Shift+Cmd+G step through matches.
+      if commandOnly, key == "f", !flags.contains(.shift) {
+        openFind()
+        return nil
+      }
+      if findVisible, commandOnly, key == "g" {
+        stepFindMatch(forward: !flags.contains(.shift))
+        return nil
+      }
+      if findFieldFocused {
+        switch event.keyCode {
+        case returnKey:
+          stepFindMatch(forward: !flags.contains(.shift))
+          return nil
+        case escapeKey:
+          closeFind()
+          return nil
+        default:
+          // Everything else (typing, arrows, Cmd+C/V) belongs to the field.
+          return event
+        }
+      }
       if selection.editingCell != nil {
         if event.keyCode == returnKey,
           event.modifierFlags.contains(.shift),
@@ -1154,6 +1487,37 @@ private struct RightClickMenu: NSViewRepresentable {
 
     @objc private func invoke() {
       handler()
+    }
+  }
+}
+
+/// Weak holder for a view's window. Weak because the window owns the
+/// view hierarchy that holds this reference.
+final class WindowReference {
+  weak var window: NSWindow?
+}
+
+/// Records the hosting window into a `WindowReference`.
+private struct WindowReader: NSViewRepresentable {
+  let reference: WindowReference
+
+  func makeNSView(context: Context) -> ReaderView {
+    let view = ReaderView()
+    view.reference = reference
+    return view
+  }
+
+  func updateNSView(_ nsView: ReaderView, context: Context) {
+    nsView.reference = reference
+    reference.window = nsView.window
+  }
+
+  final class ReaderView: NSView {
+    var reference: WindowReference?
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      reference?.window = window
     }
   }
 }

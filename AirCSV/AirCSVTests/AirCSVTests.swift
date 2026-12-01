@@ -426,4 +426,76 @@ final class AirCSVTests: XCTestCase {
         XCTAssertEqual(doc.headers.map(\.name), ["C", "D"])
         XCTAssertEqual(doc.rows[0].cells.map(\.content), ["3", "4"])
     }
+
+    // MARK: - Find
+
+    func testFindMatcherRejectsEmptyQuery() {
+        XCTAssertNil(FindMatcher(query: ""))
+    }
+
+    func testFindMatcherASCIIIsCaseInsensitive() {
+        let matcher = FindMatcher(query: "MuNiCh")!
+        XCTAssertTrue(matcher.matches("munich"))
+        XCTAssertTrue(matcher.matches("Greater MUNICH area"))
+        XCTAssertFalse(matcher.matches("Munic"))
+        XCTAssertFalse(matcher.matches(""))
+    }
+
+    func testFindMatcherASCIIQueryInNonASCIIContent() {
+        let matcher = FindMatcher(query: "ller")!
+        XCTAssertTrue(matcher.matches("Noah Müller"))
+        XCTAssertFalse(FindMatcher(query: "e")!.matches("café"))
+    }
+
+    func testFindMatcherASCIIFoldingLeavesSymbolsAlone() {
+        // '@' (0x40) and '[' (0x5B) border the A-Z range and must not fold.
+        XCTAssertFalse(FindMatcher(query: "`")!.matches("@"))
+        XCTAssertFalse(FindMatcher(query: "{")!.matches("["))
+        XCTAssertTrue(FindMatcher(query: "@EXAMPLE.com")!.matches("a@example.COM"))
+    }
+
+    func testFindMatcherNonASCIIIsCaseInsensitive() {
+        let matcher = FindMatcher(query: "MÜLLER")!
+        XCTAssertTrue(matcher.matches("Noah Müller"))
+        XCTAssertFalse(matcher.matches("Noah Muller"))
+    }
+
+    @MainActor
+    func testFindMatchesInReadingOrder() {
+        let doc = CSVDocument()
+        doc.parseCSV(content: "Name,City\nAnna,Berlin\nBob,Annaberg\nCara,Bonn\nanna,x")
+        let matches = CSVDocument.findMatches(
+            of: FindMatcher(query: "anna")!, rows: doc.rows, headers: doc.headers)!
+        XCTAssertEqual(matches.map { [$0.row, $0.column] }, [[0, 0], [1, 1], [3, 0]])
+        XCTAssertEqual(matches[1].address, CellAddress(rowID: doc.rows[1].id, headerID: doc.headers[1].id))
+    }
+
+    @MainActor
+    func testFindMatchesSpanManyChunks() {
+        let doc = CSVDocument()
+        let body = (0..<10_000).map { $0.isMultiple(of: 1000) ? "hit\($0)" : "row\($0)" }
+        doc.parseCSV(content: "A\n" + body.joined(separator: "\n"))
+        let matches = CSVDocument.findMatches(
+            of: FindMatcher(query: "HIT")!, rows: doc.rows, headers: doc.headers)!
+        XCTAssertEqual(matches.map(\.row), Array(stride(from: 0, to: 10_000, by: 1000)))
+    }
+
+    @MainActor
+    func testFindMatchesCancelled() {
+        let doc = CSVDocument()
+        doc.parseCSV(content: "A\nx")
+        let cancellation = FindCancellation()
+        cancellation.cancel()
+        XCTAssertNil(CSVDocument.findMatches(
+            of: FindMatcher(query: "x")!, rows: doc.rows, headers: doc.headers,
+            cancellation: cancellation))
+    }
+
+    func testHighlightedMarksEveryOccurrence() {
+        let highlighted = CSVDocument.highlighted("Anna and ANNA", query: "anna")
+        let marked = highlighted.runs
+            .filter { $0.backgroundColor != nil }
+            .map { String(highlighted[$0.range].characters) }
+        XCTAssertEqual(marked, ["Anna", "ANNA"])
+    }
 }
